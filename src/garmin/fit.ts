@@ -9,6 +9,9 @@ import { unzipSync } from "fflate";
 const SEMICIRCLES_TO_DEGREES = 180 / 2 ** 31;
 const MAX_ARCHIVE_BYTES = 12 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 32 * 1024 * 1024;
+export const MAX_RECORD_BUCKETS = 40;
+export const MAX_FIT_EVENTS = 100;
+export const ASCENT_HYSTERESIS_METERS = 2;
 
 export interface FitDecodeOptions {
   /** Include the record timeline, evenly downsampled to at most `maxRecords` points. */
@@ -68,7 +71,7 @@ export function unzipActivity(bytes: Uint8Array): Array<{ name: string; data: Ui
   if (!isZip(bytes)) return [{ name: "activity.fit", data: bytes }];
   let total = 0;
   let count = 0;
-  return Object.entries(unzipSync(bytes, { filter: (file) => {
+  const entries = Object.entries(unzipSync(bytes, { filter: (file) => {
     if (!/\.fit$/i.test(file.name)) return false;
     if (!Number.isSafeInteger(file.originalSize) || file.originalSize < 0) throw new Error("Invalid activity archive entry size.");
     total += file.originalSize;
@@ -76,6 +79,13 @@ export function unzipActivity(bytes: Uint8Array): Array<{ name: string; data: Ui
     if (count > 10 || total > MAX_UNPACKED_BYTES) throw new Error("Activity archive exceeds the unpacked safety limit.");
     return true;
   } })).map(([name, data]) => ({ name, data }));
+
+  let actualTotal = 0;
+  for (const entry of entries) {
+    actualTotal += entry.data.byteLength;
+    if (actualTotal > MAX_UNPACKED_BYTES) throw new Error("Activity archive exceeds the unpacked safety limit.");
+  }
+  return entries;
 }
 
 export function decodeFit(fileName: string, data: Uint8Array, options: FitDecodeOptions): DecodedFitFile {
@@ -85,15 +95,21 @@ export function decodeFit(fileName: string, data: Uint8Array, options: FitDecode
   }
 
   const { messages, errors } = new Decoder(stream).read({ includeUnknownData: false });
-  const all = <T extends object>(list: T[] | undefined) => list?.map((message) => withDegrees(message as Message, !!options.includeLocations));
-  const records = (all(messages.recordMesgs) ?? []) as Message[];
-  const start = seconds(records[0]?.timestamp) ?? 0;
-  const window = records.filter((record) => {
-    const timestamp = seconds(record.timestamp);
-    const elapsed = timestamp === undefined ? undefined : timestamp - start;
-    return elapsed !== undefined && elapsed >= (options.startSeconds ?? 0) && elapsed <= (options.endSeconds ?? Infinity);
-  });
+  const includeLocations = !!options.includeLocations;
+  const all = <T extends object>(list: T[] | undefined) => list?.map((message) => withDegrees(message as Message, includeLocations));
+  const rawRecords = (messages.recordMesgs ?? []) as Message[];
+  const start = seconds(rawRecords[0]?.timestamp) ?? 0;
+  const window = options.includeRecords
+    ? rawRecords
+        .filter((record) => {
+          const timestamp = seconds(record.timestamp);
+          const elapsed = timestamp === undefined ? undefined : timestamp - start;
+          return elapsed !== undefined && elapsed >= (options.startSeconds ?? 0) && elapsed <= (options.endSeconds ?? Infinity);
+        })
+        .map((record) => withDegrees(record, includeLocations))
+    : [];
   const timerEvents = (messages.eventMesgs ?? []).filter((event) => event.event === "timer" && event.timestamp instanceof Date && (event.eventType === "start" || String(event.eventType).startsWith("stop")));
+  const downsampled = window.length > options.maxRecords;
 
   const decoded: DecodedFitFile = {
     fileName,
@@ -102,24 +118,37 @@ export function decodeFit(fileName: string, data: Uint8Array, options: FitDecode
     activity: messages.activityMesgs?.[0],
     sessions: all(messages.sessionMesgs),
     laps: all(messages.lapMesgs),
-    distanceSplits: distanceSplits(records, options.splitDistance, timerEvents as Message[]),
+    distanceSplits: distanceSplits(rawRecords, options.splitDistance, timerEvents as Message[]),
     splitTimeMethod: timerEvents.length ? "timer events where available; interpolated between samples" : "elapsed time between samples; pauses may be included (no timer events)",
-    ...(options.includeRecords && { lapAnalysis: summarizeLaps(records, (messages.lapMesgs ?? []) as Message[], start) }),
+    ...(options.includeRecords && { lapAnalysis: summarizeLaps(rawRecords, (messages.lapMesgs ?? []) as Message[], start) }),
     splits: all(messages.splitMesgs),
     splitSummaries: all(messages.splitSummaryMesgs),
     timeInZone: messages.timeInZoneMesgs,
     devices: uniqueDevices(messages.deviceInfoMesgs ?? []),
-    events: messages.eventMesgs?.filter((event) => event.event !== "timer" || event.eventType !== "start"),
-    recordCount: records.length,
+    events: capEvents(messages.eventMesgs as Message[] | undefined),
+    recordCount: rawRecords.length,
     ...(options.includeRecords && {
       records: recordTable(downsample(window, options.maxRecords), start),
-      recordBuckets: summarizeBuckets(window, options.maxRecords, start),
+      ...(downsampled && { recordBuckets: summarizeBuckets(window, Math.min(options.maxRecords, MAX_RECORD_BUCKETS), start) }),
       heartRateChanges: heartRateChanges(window, start),
       ...(options.targetHeartRate !== undefined && { heartRateTarget: targetHeartRate(window, start, options.startSeconds ?? 0, options.targetHeartRate) }),
-      sampling: { totalRecords: records.length, windowRecords: window.length, returnedRecords: Math.min(window.length, options.maxRecords), startSeconds: options.startSeconds ?? 0, endSeconds: options.endSeconds ?? null, note: "Rows are sampled; bucket extrema and changes use all records in the requested window. Up to 50 adjacent changes >=20 bpm within 30 seconds are shown; these are observations, not diagnoses." },
+      sampling: {
+        totalRecords: rawRecords.length,
+        windowRecords: window.length,
+        returnedRecords: Math.min(window.length, options.maxRecords),
+        startSeconds: options.startSeconds ?? 0,
+        endSeconds: options.endSeconds ?? null,
+        note: downsampled
+          ? "Rows are downsampled; bucket extrema and changes use all records in the requested window. Up to 50 adjacent changes >=20 bpm within 30 seconds are shown; these are observations, not diagnoses."
+          : "All records in the requested window are returned (recordBuckets omitted). Up to 50 adjacent changes >=20 bpm within 30 seconds are shown; these are observations, not diagnoses.",
+      },
     }),
   };
-  return options.includeLocations ? decoded : stripLocations(decoded) as DecodedFitFile;
+  if (includeLocations) return decoded;
+  const { records, ...rest } = decoded;
+  const stripped = stripLocations(rest) as DecodedFitFile;
+  if (records !== undefined) stripped.records = records;
+  return stripped;
 }
 
 /** Remove coordinate fields at any nesting level; preserve Date instances. */
@@ -141,6 +170,24 @@ function withDegrees(message: Message, includeLocations: boolean): Message {
     converted[key] = typeof value === "number" && /(Lat|Long)$/.test(key) ? value * SEMICIRCLES_TO_DEGREES : value;
   }
   return converted;
+}
+
+const PRIORITY_EVENTS = new Set(["timer", "lap", "workout", "workoutStep", "session", "sport", "activity", "coursePoint"]);
+
+/** Drop redundant timer-start events and cap remaining events, keeping high-signal activity events first. */
+function capEvents(rawEvents: Message[] | undefined): unknown[] | undefined {
+  if (!rawEvents) return undefined;
+  const filtered = rawEvents.filter((event) => event.event !== "timer" || event.eventType !== "start");
+  if (filtered.length <= MAX_FIT_EVENTS) return filtered;
+  const keep = new Set<number>();
+  for (let i = 0; i < filtered.length && keep.size < MAX_FIT_EVENTS; i++) {
+    const event = filtered[i]!;
+    if (typeof event.event === "string" && PRIORITY_EVENTS.has(event.event)) keep.add(i);
+  }
+  for (let i = 0; i < filtered.length && keep.size < MAX_FIT_EVENTS; i++) {
+    keep.add(i);
+  }
+  return filtered.filter((_, index) => keep.has(index));
 }
 
 /** Devices are logged repeatedly during an activity; keep one merged entry per device. */
@@ -198,20 +245,36 @@ export function distanceSplits(records: Message[], splitMeters: number, events: 
   const splits: DistanceSplit[] = [];
   const firstDistance = points[0]?.d ?? 0;
   let boundary = firstDistance + splitMeters;
-  const orderedEvents = events.filter((event) => event.event === "timer" && seconds(event.timestamp) !== undefined).sort((a,b) => seconds(a.timestamp)! - seconds(b.timestamp)!);
-  const activeSeconds = (from: number, to: number) => {
-    if (!orderedEvents.length) return Math.max(0, to - from);
-    let active = true, cursor = from, total = 0;
-    for (const event of orderedEvents) {
-      const time = seconds(event.timestamp)!;
-      if (time > to) break;
-      if (time > cursor && active) total += time - cursor;
-      if (time > cursor) cursor = time;
-      const type = String(event.eventType);
-      if (type === "start") active = true;
-      else if (type.startsWith("stop")) active = false;
+  const orderedEvents: Array<{ time: number; active: boolean }> = [];
+  for (const event of events) {
+    if (event.event !== "timer") continue;
+    const time = seconds(event.timestamp);
+    if (time === undefined) continue;
+    const type = String(event.eventType);
+    if (type === "start") orderedEvents.push({ time, active: true });
+    else if (type.startsWith("stop")) orderedEvents.push({ time, active: false });
+  }
+  orderedEvents.sort((a, b) => a.time - b.time);
+
+  let eventIndex = 0;
+  let timerActive = true;
+  const activeSeconds = (from: number, to: number): number => {
+    if (to <= from) return 0;
+    if (!orderedEvents.length) return to - from;
+    while (eventIndex < orderedEvents.length && orderedEvents[eventIndex]!.time <= from) {
+      timerActive = orderedEvents[eventIndex]!.active;
+      eventIndex++;
     }
-    return total + (active ? to - cursor : 0);
+    let cursor = from;
+    let total = 0;
+    while (eventIndex < orderedEvents.length && orderedEvents[eventIndex]!.time <= to) {
+      const event = orderedEvents[eventIndex]!;
+      if (event.time > cursor && timerActive) total += event.time - cursor;
+      if (event.time > cursor) cursor = event.time;
+      timerActive = event.active;
+      eventIndex++;
+    }
+    return total + (timerActive ? to - cursor : 0);
   };
   let acc = { seconds: 0, hrSeconds: 0, hrSum: 0, ascent: 0 };
   const add = (time: number, hr: number | undefined) => {
@@ -234,6 +297,7 @@ export function distanceSplits(records: Message[], splitMeters: number, events: 
     acc = { seconds: 0, hrSeconds: 0, hrSum: 0, ascent: 0 };
   };
 
+  let altRef = points[0]?.alt;
   for (let index = 1; index < points.length; index++) {
     const a = points[index - 1]!;
     const b = points[index]!;
@@ -241,7 +305,17 @@ export function distanceSplits(records: Message[], splitMeters: number, events: 
     const counted = dt > 0 ? activeSeconds(a.t, b.t) : 0;
     const dd = b.d - a.d;
     const hr = b.hr ?? a.hr;
-    const gain = a.alt !== undefined && b.alt !== undefined ? Math.max(0, b.alt - a.alt) : 0;
+    let gain = 0;
+    if (b.alt !== undefined) {
+      if (altRef === undefined) {
+        altRef = b.alt;
+      } else if (b.alt >= altRef + ASCENT_HYSTERESIS_METERS) {
+        gain = b.alt - altRef;
+        altRef = b.alt;
+      } else if (b.alt <= altRef - ASCENT_HYSTERESIS_METERS) {
+        altRef = b.alt;
+      }
+    }
     let from = a.d;
     while (dd > 0 && b.d >= boundary) {
       add((counted * (boundary - from)) / dd, hr);
@@ -261,7 +335,7 @@ export function distanceSplits(records: Message[], splitMeters: number, events: 
 /** Fixed buckets include min/max over all records, rather than sampled rows. */
 export function summarizeBuckets(records: Message[], max: number, start: number): unknown[] {
   if (!records.length) return [];
-  const size = Math.ceil(records.length / max);
+  const size = Math.ceil(records.length / Math.max(1, max));
   const result = [];
   for (let i = 0; i < records.length; i += size) {
     const group = records.slice(i, i + size);
@@ -296,11 +370,47 @@ export function targetHeartRate(records: Message[], start: number, windowStart: 
   return { targetBpm: target, referenceWindowStartSeconds: windowStart, firstSampleSeconds: firstSample ? seconds(firstSample.timestamp)! - start : null, firstReachedSeconds: elapsed ?? null, secondsAfterWindowStart: elapsed === undefined ? null : elapsed - windowStart, note: "First recorded sample at or above target; not a physiological response-time measurement. Sparse samples or an already-elevated starting HR affect the result." };
 }
 
+function findBound(times: number[], target: number, upper: boolean): number {
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const value = times[mid]!;
+    if (upper ? value <= target : value < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 export function summarizeLaps(records: Message[], laps: Message[], start: number): unknown[] {
+  if (!laps.length) return [];
+  const timedRecords: Message[] = [];
+  const times: number[] = [];
+  let sorted = true;
+  let prevTime = -Infinity;
+  for (const record of records) {
+    const time = seconds(record.timestamp);
+    if (time === undefined) continue;
+    if (time < prevTime) sorted = false;
+    prevTime = time;
+    timedRecords.push(record);
+    times.push(time);
+  }
+  if (!sorted) {
+    const paired = timedRecords.map((record, index) => ({ record, time: times[index]! }));
+    paired.sort((a, b) => a.time - b.time);
+    for (let i = 0; i < paired.length; i++) {
+      timedRecords[i] = paired[i]!.record;
+      times[i] = paired[i]!.time;
+    }
+  }
+
   return laps.map((lap, index) => {
     const from = seconds(lap.startTime), to = seconds(lap.timestamp);
     if (from === undefined || to === undefined || to < from) return { lap: index + 1, available: false };
-    const samples = records.filter(record => { const time = seconds(record.timestamp); return time !== undefined && time >= from && time <= to; });
+    const lo = findBound(times, from, false);
+    const hi = findBound(times, to, true);
+    const samples = timedRecords.slice(lo, hi);
     const bucket = summarizeBuckets(samples, 1, start)[0] as Record<string, unknown> | undefined;
     return { lap: index + 1, startSeconds: from - start, endSeconds: to - start, ...(bucket ?? { samples: 0 }), note: "Sample averages are unweighted; lap boundaries may share a sample." };
   });

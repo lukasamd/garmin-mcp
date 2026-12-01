@@ -53,6 +53,7 @@ export class GarminClient {
   readonly #apiKey: string;
   readonly #kv: KVNamespace;
   readonly #fetch: typeof fetch;
+  #scopePromise?: Promise<string>;
 
   constructor(config: GarminConfig) {
     if (!config.apiKey) {
@@ -67,12 +68,23 @@ export class GarminClient {
     this.#fetch = config.fetch ?? fetch.bind(globalThis);
   }
 
+  /** Short hash identifying this API key and region for per-user caching. */
+  async cacheScope(): Promise<string> {
+    this.#scopePromise ??= sha256(`${this.baseUrl}|${this.#apiKey}`).then((hash) => hash.slice(0, 16));
+    return this.#scopePromise;
+  }
+
   /** GET a JSON endpoint. Returns `null` when Garmin answers 204 (no data). */
   async getJson<T = unknown>(path: string, query?: Query): Promise<T | null> {
     const response = await this.#get(path, query, "application/json");
     if (response.status === 204) return null;
     const text = await response.text();
-    return text ? (JSON.parse(text) as T) : null;
+    if (!text) return null;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new GarminApiError("Garmin returned an unexpected non-JSON response. Retry later.", 502);
+    }
   }
 
   /** GET a binary endpoint, such as an activity file download. */
@@ -123,17 +135,26 @@ export class GarminClient {
   }
 
   async #send(url: URL, token: string, accept: string): Promise<Response> {
+    return this.#fetchWithRetry(() =>
+      this.#fetch(url, {
+        headers: { Authorization: `Bearer ${token}`, Accept: accept },
+        redirect: "manual",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      }),
+    );
+  }
+
+  async #fetchWithRetry(makeRequest: () => Promise<Response>): Promise<Response> {
     try {
-      const request = () => this.#fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: accept }, redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-      const response = await request();
+      const response = await makeRequest();
       if (response.status !== 429 && response.status !== 503) return response;
       const header = response.headers.get("retry-after");
       const delay = header && /^\d+$/.test(header) ? Number(header) * 1000 : header ? Infinity : 300;
       // Do not sleep longer than two seconds; leave longer retry policies to the client.
       if (delay > 2000) return response;
       await response.body?.cancel();
-      await new Promise(resolve => setTimeout(resolve, delay));
-      return await request();
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return await makeRequest();
     } catch (error) {
       throw networkError(error);
     }
@@ -145,7 +166,9 @@ export class GarminClient {
     const isFresh = (token: CachedToken | null | undefined): token is CachedToken =>
       !!token && token.expiresAt - TOKEN_EXPIRY_MARGIN_S > now;
 
-    if (!forceRefresh) {
+    if (forceRefresh) {
+      memoryTokens.delete(cacheKey);
+    } else {
       const inMemory = memoryTokens.get(cacheKey);
       if (isFresh(inMemory)) return inMemory.accessToken;
       const stored = await this.#kv.get<CachedToken>(cacheKey, "json").catch(() => null);
@@ -175,18 +198,15 @@ export class GarminClient {
   }
 
   async #exchangeKey(): Promise<CachedToken> {
-    let response: Response;
-    try {
-      response = await this.#fetch(new URL(TOKEN_PATH, this.baseUrl), {
+    const response = await this.#fetchWithRetry(() =>
+      this.#fetch(new URL(TOKEN_PATH, this.baseUrl), {
         method: "POST",
         // The endpoint answers with the raw token and rejects `Accept: application/json` (406).
         headers: { Authorization: `ApiKey ${this.#apiKey}`, Accept: "*/*" },
         redirect: "manual",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw networkError(error);
-    }
+      }),
+    );
 
     if (response.status === 401 || response.status === 403) {
       throw new GarminApiError(
@@ -205,7 +225,12 @@ export class GarminClient {
 function parseAccessToken(body: string): string {
   const trimmed = body.trim();
   if (trimmed.startsWith("{")) {
-    const json = JSON.parse(trimmed) as Record<string, unknown>;
+    let json: Record<string, unknown>;
+    try {
+      json = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      throw new GarminApiError("Garmin's token endpoint returned malformed JSON.", 502);
+    }
     const token = json.access_token ?? json.accessToken ?? json.token;
     if (typeof token === "string" && token) return token;
     throw new GarminApiError("Garmin's token endpoint returned an unexpected response.", 502);

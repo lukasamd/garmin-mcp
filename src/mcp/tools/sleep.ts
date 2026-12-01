@@ -15,7 +15,7 @@ export function registerSleepTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get sleep", ...READ_ONLY },
     },
     ({ date = today }) =>
-      safely(async () => jsonResult(await garmin.getJson("/sleep-service/sleep/dailySleep", { date }))),
+      safely(async () => jsonResult(await garmin.getJson("/sleep-service/sleep/dailySleep", { date })), "garmin_get_sleep"),
   );
 
   server.registerTool(
@@ -39,7 +39,7 @@ export function registerSleepTools({ server, garmin, today }: ToolContext) {
           }),
         );
         return jsonResult(detail === "full" ? nights : aggregate(nights.map(summarizeSleep), period), { note: coverageNote(nights, range.start, range.end) });
-      }),
+      }, "garmin_get_sleep_history"),
   );
 
   server.registerTool(
@@ -55,8 +55,10 @@ export function registerSleepTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get overnight HRV", ...READ_ONLY },
     },
     ({ date = today, includeReadings }) =>
-      safely(async () =>
-        jsonResult(await garmin.getJson(`/hrv-service/hrv/${date}`), { omit: includeReadings ? [] : ["hrvReadings"] }),
+      safely(
+        async () =>
+          jsonResult(await garmin.getJson(`/hrv-service/hrv/${date}`), { omit: includeReadings ? [] : ["hrvReadings"] }),
+        "garmin_get_hrv",
       ),
   );
 
@@ -65,11 +67,11 @@ export function registerSleepTools({ server, garmin, today }: ToolContext) {
     {
       title: "Get HRV history",
       description:
-        "Daily HRV summaries for a range: last-night average, weekly average, baseline and status per day. Use for recovery trends. Defaults to the last 28 days; up to 366 days.",
-      inputSchema: z.object(dateRange),
+        "Daily HRV summaries for a range: last-night average, weekly average, baseline and status per day. Use for recovery trends; period=week or period=month aggregates HRV per period. Defaults to the last 28 days; up to 366 days.",
+      inputSchema: z.object({ ...dateRange, period }),
       annotations: { title: "Get HRV history", ...READ_ONLY },
     },
-    (input) =>
+    ({ period, ...input }) =>
       safely(async () => {
         const range = resolveRange(today, input, { defaultDays: 28 });
         if ("error" in range) return error(range.error);
@@ -78,7 +80,11 @@ export function registerSleepTools({ server, garmin, today }: ToolContext) {
           const page = await garmin.getJson<{ hrvSummaries?: Array<Record<string, unknown>> }>(`/hrv-service/hrv/daily/${from}/${to}`);
           return page?.hrvSummaries ?? [];
         });
-        return jsonResult(summaries, { note: coverageNote(summaries, range.start, range.end) });
-      }),
+        const data =
+          period === "day"
+            ? summaries
+            : aggregate(summaries, period, { countKey: "nights", extremes: ["lastNightAvg"] });
+        return jsonResult(data, { note: coverageNote(summaries, range.start, range.end) });
+      }, "garmin_get_hrv_history"),
   );
 }

@@ -1,13 +1,52 @@
 import { z } from "zod";
 import { decodeFit, unzipActivity } from "../../garmin/fit";
-import { dateWindows, daysBetween } from "../../garmin/dates";
+import { daysBetween } from "../../garmin/dates";
 import { type ToolContext, READ_ONLY, date, dateRange, fetchInWindows, resolveRange } from "../context";
-import { error, jsonResult, safely } from "../result";
+import { error, jsonResult, safely, stripLocationFields } from "../result";
 import { activityTotals } from "../summaries";
 
 const PAGE_SIZE = 100;
-/** Upper bound for groupBy, which pages through every match: ten requests. */
+/** Upper bound for groupBy, which pages through every match. */
+const MAX_GROUPED_REQUESTS = 15;
 const MAX_GROUPED_ACTIVITIES = 1000;
+
+const FIT_CACHE_MAX_ENTRIES = 2;
+const FIT_CACHE_MAX_BYTES = 5 * 1024 * 1024;
+const FIT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedFitArchive {
+  archive: Uint8Array;
+  expiresAt: number;
+}
+
+const FIT_ARCHIVE_CACHE = new Map<string, CachedFitArchive>();
+
+function getCachedFitArchive(key: string): Uint8Array | undefined {
+  const entry = FIT_ARCHIVE_CACHE.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    FIT_ARCHIVE_CACHE.delete(key);
+    return undefined;
+  }
+  FIT_ARCHIVE_CACHE.delete(key);
+  FIT_ARCHIVE_CACHE.set(key, entry);
+  return entry.archive;
+}
+
+function setCachedFitArchive(key: string, archive: Uint8Array): void {
+  if (archive.byteLength > FIT_CACHE_MAX_BYTES) return;
+  const now = Date.now();
+  for (const [k, v] of FIT_ARCHIVE_CACHE) {
+    if (v.expiresAt <= now) FIT_ARCHIVE_CACHE.delete(k);
+  }
+  FIT_ARCHIVE_CACHE.delete(key);
+  while (FIT_ARCHIVE_CACHE.size >= FIT_CACHE_MAX_ENTRIES) {
+    const oldestKey = FIT_ARCHIVE_CACHE.keys().next().value;
+    if (oldestKey === undefined) break;
+    FIT_ARCHIVE_CACHE.delete(oldestKey);
+  }
+  FIT_ARCHIVE_CACHE.set(key, { archive, expiresAt: now + FIT_CACHE_TTL_MS });
+}
 
 /** Social and display fields that only add noise for the model. */
 const ACTIVITY_NOISE = [
@@ -139,6 +178,10 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
           .enum(["summary", "full"])
           .default("summary")
           .describe("summary: compact rows (100 fit in one call). full: Garmin's complete records, for at most ~30 activities."),
+        includeLocations: z
+          .boolean()
+          .default(false)
+          .describe("Include GPS coordinates (start/end latitude and longitude); off by default for privacy."),
         groupBy: z
           .enum(["week", "month", "total"])
           .optional()
@@ -149,12 +192,12 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     (input) =>
       safely(async () => {
         if (input.startDate && input.endDate && input.startDate > input.endDate) return error("startDate must not be after endDate.");
-        const search = (start: number, limit: number, from = input.startDate, to = input.endDate) =>
+        const search = (start: number, limit: number) =>
           garmin.getJson<Activity[]>("/activitylist-service/activities/search/activities", {
             start,
             limit,
-            startDate: from,
-            endDate: to,
+            startDate: input.startDate,
+            endDate: input.endDate,
             activityType: input.activityType,
             activitySubType: input.activitySubType,
             excludedActivitySubType: input.excludedActivitySubTypes,
@@ -186,36 +229,55 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
           });
 
         if (input.groupBy) {
+          if (input.startDate) {
+            const effectiveEnd = input.endDate ?? today;
+            if (input.startDate > effectiveEnd || daysBetween(input.startDate, effectiveEnd) > 366) {
+              return error("Grouped activity ranges must be ordered and at most 366 days.");
+            }
+          }
           const all: Activity[] = [];
-          if (input.startDate && input.endDate && (input.startDate > input.endDate || daysBetween(input.startDate, input.endDate) > 366)) return error("Grouped activity ranges must be ordered and at most 366 days.");
-          const windows = input.startDate && input.endDate ? dateWindows(input.startDate, input.endDate, 90) : [[input.startDate, input.endDate]];
           const seen = new Set<string>();
           let requests = 0;
           let partial = false;
-          outer: for (const [from, to] of windows) {
-            for (let start = 0; ; start += PAGE_SIZE) {
-              // Two outbound attempts per page plus auth/KV must fit Workers Free's subrequest limit.
-              if (++requests > 20 || all.length >= MAX_GROUPED_ACTIVITIES) { partial = true; break outer; }
-              let page: Activity[];
-              try { page = (await search(start, PAGE_SIZE, from, to)) ?? []; }
-              catch { partial = true; break outer; }
-              let added = 0;
-              for (const activity of page) {
-                const id = activity.activityId;
-                if (id !== undefined && id !== null) {
-                  const key = String(id);
-                  if (seen.has(key)) continue;
-                  seen.add(key);
-                }
-                if (all.length >= MAX_GROUPED_ACTIVITIES) { partial = true; break outer; }
-                all.push(activity); added++;
+          for (let start = 0; ; start += PAGE_SIZE) {
+            // Keep outbound calls bounded within Workers Free's subrequest limit.
+            if (++requests > MAX_GROUPED_REQUESTS || all.length >= MAX_GROUPED_ACTIVITIES) {
+              partial = true;
+              break;
+            }
+            let page: Activity[];
+            try {
+              page = (await search(start, PAGE_SIZE)) ?? [];
+            } catch (cause) {
+              if (all.length === 0) throw cause;
+              partial = true;
+              break;
+            }
+            let added = 0;
+            for (const activity of page) {
+              const id = activity.activityId;
+              if (id !== undefined && id !== null) {
+                const key = String(id);
+                if (seen.has(key)) continue;
+                seen.add(key);
               }
-              if (page.length < PAGE_SIZE) break;
-              if (added === 0) { partial = true; break outer; }
+              if (all.length >= MAX_GROUPED_ACTIVITIES) {
+                partial = true;
+                break;
+              }
+              all.push(activity);
+              added++;
+            }
+            if (partial || page.length < PAGE_SIZE) break;
+            if (added === 0) {
+              partial = true;
+              break;
             }
           }
-          const totals = activityTotals(all.map(summarizeActivity), input.groupBy);
-          const grand = activityTotals(all.map(summarizeActivity), "total").find((row) => row.sport === "all");
+          const summarized = all.map(summarizeActivity);
+          const totals = activityTotals(summarized, input.groupBy);
+          const grandTotals = input.groupBy === "total" ? totals : activityTotals(summarized, "total");
+          const grand = grandTotals.find((row) => row.sport === "all");
           const note =
             `${all.length} activities in total: ${grand?.distanceKm ?? "unknown"} km, ${grand?.durationHours ?? "unknown"} h.` +
             " Periods without activities are not listed." +
@@ -229,9 +291,9 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
             ? `${rows.length} activities (page full; more may exist: call again with start=${input.start + input.limit}).`
             : `${rows.length} activit${rows.length === 1 ? "y" : "ies"}; no more results.`;
         return input.detail === "full"
-          ? jsonResult(rows, { note, omit: ACTIVITY_NOISE })
+          ? jsonResult(input.includeLocations ? rows : stripLocationFields(rows), { note, omit: ACTIVITY_NOISE })
           : jsonResult(rows.map(summarizeActivity), { note });
-      }),
+      }, "garmin_search_activities"),
   );
 
   server.registerTool(
@@ -239,12 +301,21 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     {
       title: "Get activity details",
       description:
-        "Full summary of one activity: metadata, measurements (training effect, load, power, dynamics, temperature…) and split summaries (intervals, run/walk, climbs).",
-      inputSchema: z.object({ activityId }),
+        "Full summary of one activity: metadata, measurements (training effect, load, power, dynamics, temperature…) and split summaries (intervals, run/walk, climbs). GPS coordinates are excluded unless includeLocations is true.",
+      inputSchema: z.object({
+        activityId,
+        includeLocations: z
+          .boolean()
+          .default(false)
+          .describe("Include GPS coordinates (start/end latitude and longitude); off by default for privacy."),
+      }),
       annotations: { title: "Get activity details", ...READ_ONLY },
     },
-    ({ activityId }) =>
-      safely(async () => jsonResult(await garmin.getJson(`/activity-service/activity/${activityId}`))),
+    ({ activityId, includeLocations }) =>
+      safely(async () => {
+        const activity = await garmin.getJson(`/activity-service/activity/${activityId}`);
+        return jsonResult(includeLocations ? activity : stripLocationFields(activity));
+      }, "garmin_get_activity"),
   );
 
   server.registerTool(
@@ -257,7 +328,10 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get activity workouts", ...READ_ONLY },
     },
     ({ activityId }) =>
-      safely(async () => jsonResult(await garmin.getJson(`/activity-service/activity/${activityId}/workouts`))),
+      safely(
+        async () => jsonResult(await garmin.getJson(`/activity-service/activity/${activityId}/workouts`)),
+        "garmin_get_activity_workouts",
+      ),
   );
 
   server.registerTool(
@@ -265,21 +339,21 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     {
       title: "Decode activity file",
       description:
-        "Decode the original FIT: sessions, laps and distance splits. Timer events are used for pauses when available; otherwise split times are elapsed-time approximations. includeRecords returns sampled rows, full-window bucket extrema and rapid HR changes. Use startSeconds/endSeconds for detailed intervals. GPS coordinates are excluded unless includeLocations is true. FIT running cadence is per leg.",
+        "Decode the original FIT: sessions, laps and distance splits. Timer events are used for pauses when available; otherwise split times are elapsed-time approximations. includeRecords (automatically enabled when startSeconds, endSeconds or targetHeartRate is set) returns sampled rows, full-window bucket extrema and rapid HR changes. Use startSeconds/endSeconds for detailed intervals. GPS coordinates are excluded unless includeLocations is true. FIT running cadence is per leg.",
       inputSchema: z.object({
         activityId,
         includeRecords: z.boolean().default(false).describe("Include the record timeline as a table."),
         startSeconds: z.number().nonnegative().optional().describe("Start of requested timeline window in elapsed seconds from the first record."),
         endSeconds: z.number().nonnegative().optional().describe("End of requested timeline window in elapsed seconds from the first record."),
         includeLocations: z.boolean().default(false).describe("Include GPS coordinates; off by default for privacy."),
-        targetHeartRate: z.number().int().min(30).max(250).optional().describe("With includeRecords, report the first recorded HR at or above this target in the selected window."),
+        targetHeartRate: z.number().int().min(30).max(250).optional().describe("Report the first recorded HR at or above this target in the selected window (automatically enables includeRecords)."),
         maxRecords: z
           .number()
           .int()
           .min(10)
           .max(1000)
           .default(200)
-          .describe("Maximum timeline rows when includeRecords is set; the timeline is evenly downsampled."),
+          .describe("Maximum timeline rows when records are included; the timeline is evenly downsampled."),
         splitDistanceMeters: z
           .number()
           .int()
@@ -293,16 +367,31 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     ({ activityId, includeRecords, maxRecords, splitDistanceMeters, startSeconds, endSeconds, includeLocations, targetHeartRate }) =>
       safely(async () => {
         if (startSeconds !== undefined && endSeconds !== undefined && startSeconds > endSeconds) return error("startSeconds must not be after endSeconds.");
-        const archive = await garmin.getBytes(`/download-service/files/activity/${activityId}`);
+        const wantRecords =
+          includeRecords || startSeconds !== undefined || endSeconds !== undefined || targetHeartRate !== undefined;
+        const cacheKey = `${await garmin.cacheScope()}:${activityId}`;
+        const cached = getCachedFitArchive(cacheKey);
+        const archive = cached ?? (await garmin.getBytes(`/download-service/files/activity/${activityId}`));
         const files = unzipActivity(archive).filter(({ name }) => /\.fit$/i.test(name));
         if (files.length === 0) {
           return error("The activity file has no FIT data (it may have been imported as GPX or TCX).");
         }
+        if (!cached) {
+          setCachedFitArchive(cacheKey, archive);
+        }
         const decoded = files.map(({ name, data }) =>
-          decodeFit(name, data, { includeRecords, maxRecords, splitDistance: splitDistanceMeters, startSeconds, endSeconds, includeLocations, targetHeartRate }),
+          decodeFit(name, data, {
+            includeRecords: wantRecords,
+            maxRecords,
+            splitDistance: splitDistanceMeters,
+            startSeconds,
+            endSeconds,
+            includeLocations,
+            targetHeartRate,
+          }),
         );
         return jsonResult(decoded.length === 1 ? decoded[0] : decoded);
-      }),
+      }, "garmin_get_activity_fit"),
   );
 
   server.registerTool(
@@ -323,6 +412,6 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
           garmin.getJson<unknown[]>(`/wellnessactivity-service/activity/summary/range/${from}/${to}`),
         );
         return jsonResult(items);
-      }),
+      }, "garmin_get_wellness_activities"),
   );
 }

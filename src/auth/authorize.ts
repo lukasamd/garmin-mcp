@@ -40,7 +40,12 @@ async function show(request: Request, env: Env, access: CloudflareAccessContext)
 
 async function submit(request: Request, env: Env): Promise<Response> {
   const oauth = env.OAUTH_PROVIDER;
-  const form = await request.formData();
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return page("Cannot authorize", "Invalid form submission.", 400);
+  }
   const handle = String(form.get("handle") ?? "");
 
   if (form.get("decision") !== "approve") {

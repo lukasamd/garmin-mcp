@@ -44,7 +44,7 @@ On top of forwarding API calls, the server shapes the responses so a model reads
 - **Long ranges:** date ranges are split into the windows each endpoint allows (28 days for steps and stress, 31 for sleep or Body Battery, 1 year for daily summaries) and the results are merged.
 - **Compact views:** activity search and the daily and sleep histories return one row of key metrics by default; `detail=full` returns Garmin's complete response.
 - **Aggregation:**
-  - Daily, sleep and weigh-in histories average by week or month (`period`).
+  - Daily, sleep, HRV and weigh-in histories average by week or month (`period`).
   - Activity search totals by period and sport (`groupBy`), merging subtypes: street, trail and treadmill running all count as running.
 - **Clean output:**
   - Nulls and social noise are dropped.
@@ -52,7 +52,7 @@ On top of forwarding API calls, the server shapes the responses so a model reads
   - Sample arrays are left out unless requested (`includeSamples`), and each result is capped at about 100,000 characters.
 - **Fixed units:** Garmin sends weight and body composition in grams although its reference says kilograms; the server returns kilograms.
 - **Decoded FIT files:** `garmin_get_activity_fit` downloads the original ZIP and decodes it with Garmin's [official FIT SDK](https://github.com/garmin/fit-javascript-sdk). It returns sessions, laps, per-kilometre splits computed from every record, Garmin's own splits, time in zones and, on request, the timeline as a table.
-- **FIT detail and privacy:** select a timeline window with `startSeconds`/`endSeconds`. With `includeRecords`, bucket minima/maxima and abrupt HR changes use all records in that window, even if individual rows are sampled. `targetHeartRate` reports the first recorded crossing, not physiological response time. GPS coordinates are excluded unless `includeLocations` is true. Split times use timer events when available and otherwise include elapsed time, which may include pauses; interpolated values are approximate.
+- **FIT detail and privacy:** select a timeline window with `startSeconds`/`endSeconds`. With `includeRecords` (automatically enabled when `startSeconds`, `endSeconds` or `targetHeartRate` is set), bucket minima/maxima and abrupt HR changes use all records in that window, even if individual rows are sampled. `targetHeartRate` reports the first recorded crossing, not physiological response time. GPS coordinates are excluded by default across `garmin_search_activities`, `garmin_get_activity` and `garmin_get_activity_fit` unless `includeLocations` is true. Split times use timer events when available and otherwise include elapsed time, which may include pauses; interpolated values are approximate.
 - **Completeness:** grouped metrics report `samplesPerField`; missing measurements are not zero. Activity aggregation may return an explicit `INCOMPLETE` warning when limits or errors prevent a full result. VO₂ max ranges are split into 28-day requests and can be summarized by week or month and sport.
 - **Actionable errors:** Garmin failures (expired key, invalid range, 429…) reach the model as tool errors that say how to fix them.
 - **"Today" in your time zone:** set by `TIMEZONE`. The server instructions include today's date and weekday.
@@ -69,17 +69,17 @@ The server exposes 28 read-only tools (`readOnlyHint`), including VO₂ max and 
 | `garmin_get_steps` | Steps, distance and goal per day | `stats/steps/daily` |
 | `garmin_get_stress` | Daily stress (0-100) | `stats/stress/daily` |
 | `garmin_get_hydration` | Logged water, goal and estimated sweat loss | `stats/hydration/daily` |
-| `garmin_get_heart_rate` | One day's heart rate: resting, min/max, 7-day average and, optionally, the full timeline | `wellness/dailyHeartRate` |
+| `garmin_get_heart_rate` | One day's heart rate: resting, min/max, 7-day average and, optionally, interval min/max (`chunks`) or the full timeline | `wellness/dailyHeartRate` |
 | `garmin_get_spo2` | One day's pulse oximetry and hourly averages | `wellness/daily/spo2acclimation` |
 | `garmin_get_body_battery` | Body Battery per day, with `chunks` for min and max per interval (e.g. hourly) | `wellness/bodyBattery/reports/daily` |
 | **Sleep and HRV** | | |
 | `garmin_get_sleep` | One night: stages, score, sleep need, heart rate, stress, SpO2 | `sleep/dailySleep` |
 | `garmin_get_sleep_history` | The nights in a range, or weekly or monthly averages | `sleep/dailySleepSummariesByDate` |
 | `garmin_get_hrv` | Overnight HRV: average, baseline and status | `hrv-service/hrv/{date}` |
-| `garmin_get_hrv_history` | HRV per day for a range | `hrv-service/hrv/daily` |
+| `garmin_get_hrv_history` | HRV per day for a range, or weekly or monthly averages (`period`) | `hrv-service/hrv/daily` |
 | **Activities** | | |
-| `garmin_search_activities` | Search with every Garmin filter; with `groupBy`, totals per week, month or range and sport | `activitylist-service/activities/search` |
-| `garmin_get_activity` | Full summary of one activity and its splits | `activity-service/activity/{id}` |
+| `garmin_search_activities` | Search with every Garmin filter; with `groupBy`, totals per week, month or range and sport (GPS excluded unless `includeLocations` is true) | `activitylist-service/activities/search` |
+| `garmin_get_activity` | Full summary of one activity and its splits (GPS excluded unless `includeLocations` is true) | `activity-service/activity/{id}` |
 | `garmin_get_activity_workouts` | Structured workout performed during the activity | `activity-service/activity/{id}/workouts` |
 | `garmin_get_activity_fit` | The decoded FIT file: sessions, laps, per-km splits, zones and timeline | `download-service/files/activity/{id}` |
 | `garmin_get_wellness_activities` | Wellness activities in a range | `wellnessactivity-service/activity/summary/range` |
@@ -101,6 +101,8 @@ Prompts (shortcuts that clients show as commands):
 
 - `readiness_check`: how ready am I to train today? Combines sleep, HRV, Body Battery, resting heart rate, stress and recent load.
 - `training_review`: a review of recent weeks of training (volume, intensity, recovery).
+- `activity_deep_dive`: detailed analysis of one activity (pacing splits, cardiac drift, HR zones, laps and elevation).
+- `fitness_trends`: multi-month review of VO₂ max, Fitness Age, resting heart rate, HRV, sleep and body composition.
 
 ## Repository layout
 
@@ -118,7 +120,7 @@ src/
     context.ts          Shared schemas (dates, ranges) and range splitting
     result.ts           Response formatting: cleanup, timestamps, size cap, errors
     summaries.ts        Compact views and aggregations (period, groupBy)
-    tools/              Tools by area: daily, sleep, activities, body, profile
+    tools/              Tools by area: daily, sleep, activities, body, profile, performance
 test/                   Vitest suite running inside workerd (Garmin mocked)
 evals/                  Synthetic prompts and a runner to test with real Claude
 .github/workflows/      CI: typecheck and tests on every push and PR
@@ -144,7 +146,7 @@ Set in `wrangler.jsonc`, under `vars`. They are not secret.
 | Name | Value | Purpose |
 |---|---|---|
 | `GARMIN_REGION` | `global` | `global` uses `personal.connectapi.garmin.com`; `cn` uses the Garmin Connect China endpoint. |
-| `TIMEZONE` | `Europe/Madrid` | IANA time zone used to resolve "today" when a tool gets no date. |
+| `TIMEZONE` | `Europe/Warsaw` | IANA time zone used to resolve "today" when a tool gets no date. |
 
 ### Bindings
 
@@ -228,7 +230,7 @@ Scripts:
   - compact views, aggregations and the kilogram conversion;
   - a real FIT file generated with the SDK's encoder.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `pnpm typecheck` and `pnpm test` on every push to `main` and every pull request. It does not deploy.
-- **Evals:** `evals/prompts.json` holds 25 realistic questions: sleep, recovery, trends, training, totals, and cases with no data or out of scope. They are in Spanish on purpose, plus one in English, to test a non-English user. `evals/run.mjs` runs them through Claude Code in headless mode against a running server, with no tools other than this MCP. It records which tools the model chose, errors, sizes and the answer. It needs the Claude CLI signed in. Results contain your data and go to `evals/results/`, which is git-ignored.
+- **Evals:** `evals/prompts.json` holds 27 realistic questions: sleep, recovery, trends, training, totals, and cases with no data or out of scope. They are in Spanish on purpose, plus one in English, to test a non-English user. `evals/run.mjs` runs them through Claude Code in headless mode against a running server, with no tools other than this MCP. It records which tools the model chose, errors, sizes and the answer. It needs the Claude CLI signed in. Results contain your data and go to `evals/results/`, which is git-ignored.
 
   ```bash
   pnpm evals --base http://localhost:8787 --model sonnet
@@ -322,7 +324,7 @@ The client opens `/authorize` in your browser: sign in with the code Access emai
 ## Limits
 
 - **Not exposed by this server:** Training Readiness, race predictions, devices, gear, courses, or workout uploads. VO₂ max is available through `garmin_get_vo2_max` when Garmin returns data. This server is read-only and on demand, with no webhooks.
-- **Rate limits:** Garmin publishes none. The server makes the requests for a range one after another, and `groupBy` scans at most 1,000 activities (10 requests).
+- **Rate limits:** Garmin publishes none. The server makes the requests for a range one after another, and `groupBy` pages directly without 90-day splitting, scanning at most 1,000 activities (15 requests).
 - **CPU:** decoding a long FIT file takes more than the 10 ms of CPU per request of the Workers Free plan. The heaviest FIT file tested in production used 157 ms and worked.
 - **Cost:** a single user's KV and Workers usage fits comfortably in Cloudflare's free tier.
 

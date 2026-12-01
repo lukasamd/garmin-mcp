@@ -5,6 +5,7 @@ import { zipSync } from "fflate";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import worker from "../src";
 import { handleAuthorize } from "../src/auth/authorize";
+import { MAX_RESULT_CHARS } from "../src/mcp/result";
 import { mockGarmin } from "./helpers";
 
 const BASE = "https://garmin-mcp.example.com";
@@ -139,6 +140,15 @@ describe("OAuth", () => {
     expect((await handleAuthorize(request, env, withAccess("another-app"))).status).toBe(403);
     expect((await handleAuthorize(request, { ...env, ACCESS_AUD: "" }, withAccess(""))).status).toBe(403);
   });
+
+  it("returns 400 when POST /authorize receives an invalid Content-Type", async () => {
+    const response = await call("/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(response.status).toBe(400);
+  });
 });
 
 describe("MCP server", () => {
@@ -154,9 +164,31 @@ describe("MCP server", () => {
   afterEach(() => garmin?.restore());
 
   it("exposes read-only Garmin tools", async () => {
-    const { tools } = await rpc<{ tools: Array<{ name: string; annotations: Record<string, boolean> }> }>("tools/list");
+    const { tools } = await rpc<{
+      tools: Array<{ name: string; title?: string; annotations?: { title?: string; readOnlyHint?: boolean } }>;
+    }>("tools/list");
     expect(tools).toHaveLength(28);
-    expect(tools.every((tool) => tool.name.startsWith("garmin_") && tool.annotations.readOnlyHint)).toBe(true);
+    expect(
+      tools.every(
+        (tool) =>
+          tool.name.startsWith("garmin_") &&
+          typeof tool.title === "string" &&
+          tool.title.length > 0 &&
+          tool.annotations?.readOnlyHint === true &&
+          typeof tool.annotations.title === "string" &&
+          tool.annotations.title.length > 0,
+      ),
+    ).toBe(true);
+  });
+
+  it("exposes all four prompts", async () => {
+    const { prompts } = await rpc<{ prompts: Array<{ name: string }> }>("prompts/list");
+    expect(prompts.map((prompt) => prompt.name).sort()).toEqual([
+      "activity_deep_dive",
+      "fitness_trends",
+      "readiness_check",
+      "training_review",
+    ]);
   });
 
   it("refreshes an authorized client and refuses refresh for another client", async () => {
@@ -198,13 +230,31 @@ describe("MCP server", () => {
     expect(JSON.parse(result.content.at(-1)!.text)).toEqual([expect.objectContaining({ month: "2026-01", sport: "running", measurements: 2, vo2Max: 50 })]);
   });
 
-  it("marks grouped results partial when a later page fails", async () => {
+  it("aggregates both nested and flat VO2 max records for period=month", async () => {
+    garmin = mockGarmin(() =>
+      Response.json([
+        { generic: { calendarDate: "2026-01-05", vo2MaxValue: 50 } },
+        { calendarDate: "2026-01-10", vo2MaxValue: 54 },
+      ]),
+    );
+    const result = await callTool("garmin_get_vo2_max", { startDate: "2026-01-01", endDate: "2026-01-20", period: "month" });
+    expect(JSON.parse(result.content.at(-1)!.text)).toEqual([
+      { month: "2026-01", measurements: 2, vo2Max: 52, vo2MaxMin: 50, vo2MaxMax: 54, sport: "generic" },
+    ]);
+  });
+
+  it("marks grouped results partial when a later page fails and errors when page 1 fails", async () => {
     garmin = mockGarmin((url) => Number(url.searchParams.get("start")) === 0
       ? Response.json(Array.from({length: 100}, (_, i) => ({ activityId: i + 1, activityType: { typeKey: "running" }, startTimeLocal: "2026-01-01 08:00:00", distance: 1000, duration: 300 })))
       : new Response(null, { status: 500 }));
     const result = await callTool("garmin_search_activities", { groupBy: "month" });
     expect(result.content[0]!.text).toContain("INCOMPLETE");
     expect(JSON.parse(result.content.at(-1)!.text)[0]).toMatchObject({ count: 100 });
+
+    garmin.restore();
+    garmin = mockGarmin(() => new Response(null, { status: 500 }));
+    const failed = await callTool("garmin_search_activities", { groupBy: "month" });
+    expect(failed.isError).toBe(true);
   });
 
   it("requests Garmin's activity types", async () => {
@@ -239,6 +289,63 @@ describe("MCP server", () => {
 
     const full = await callTool("garmin_get_heart_rate", { date: "2026-11-01", includeSamples: true });
     expect(JSON.parse(full.content.at(-1)!.text)).toHaveProperty("heartRateValues");
+  });
+
+  it("buckets heart rate into chunks and formats epoch-ms samples as local ISO strings", async () => {
+    garmin = mockGarmin(() =>
+      Response.json({
+        restingHeartRate: 48,
+        startTimestampGMT: "2026-01-14T23:00:00.0",
+        startTimestampLocal: "2026-01-15T00:00:00.0",
+        endTimestampGMT: "2026-01-15T23:00:00.0",
+        heartRateValues: [
+          [1768452660000, 50],
+          [1768452720000, 61],
+        ],
+      }),
+    );
+
+    const chunked = await callTool("garmin_get_heart_rate", { date: "2026-01-15", chunks: 24 });
+    const chunkedBody = JSON.parse(chunked.content.at(-1)!.text);
+    expect(chunkedBody.intervals).toEqual([
+      { start: "2026-01-15T05:00", end: "2026-01-15T06:00", min: 50, max: 61, avg: 55.5, samples: 2 },
+    ]);
+    expect(chunkedBody).not.toHaveProperty("heartRateValues");
+
+    const sampled = await callTool("garmin_get_heart_rate", { date: "2026-01-15", includeSamples: true });
+    const sampledBody = JSON.parse(sampled.content.at(-1)!.text);
+    expect(sampledBody.heartRateValues).toEqual([
+      ["2026-01-15T05:51", 50],
+      ["2026-01-15T05:52", 61],
+    ]);
+  });
+
+  it("strips activity coordinates by default and includes them when includeLocations=true", async () => {
+    garmin = mockGarmin(() =>
+      Response.json({
+        activityId: 42,
+        activityName: "Morning Run",
+        startLatitude: 48.8584,
+        startLongitude: 2.2945,
+        endLatitude: 48.86,
+        endLongitude: 2.3,
+      }),
+    );
+
+    const stripped = await callTool("garmin_get_activity", { activityId: 42 });
+    const strippedBody = JSON.parse(stripped.content.at(-1)!.text);
+    expect(strippedBody).toEqual({ activityId: 42, activityName: "Morning Run" });
+
+    const withLocations = await callTool("garmin_get_activity", { activityId: 42, includeLocations: true });
+    const withLocationsBody = JSON.parse(withLocations.content.at(-1)!.text);
+    expect(withLocationsBody).toEqual({
+      activityId: 42,
+      activityName: "Morning Run",
+      startLatitude: 48.8584,
+      startLongitude: 2.2945,
+      endLatitude: 48.86,
+      endLongitude: 2.3,
+    });
   });
 
   it("maps search filters to Garmin's query parameters", async () => {
@@ -329,6 +436,41 @@ describe("MCP server", () => {
     expect(report).not.toHaveProperty("bodyBatteryValuesArray");
   });
 
+  it("falls back to Body Battery levels when dayEnd <= dayStart", async () => {
+    garmin = mockGarmin(() =>
+      Response.json([
+        {
+          date: "2026-01-15",
+          startTimestampGMT: "2026-01-15T00:00:00.0",
+          startTimestampLocal: "2026-01-15T00:00:00.0",
+          endTimestampGMT: "2026-01-15T00:00:00.0",
+          bodyBatteryValuesArray: [[1768435200000, 65]],
+        },
+      ]),
+    );
+    const result = await callTool("garmin_get_body_battery", { startDate: "2026-01-15", endDate: "2026-01-15", chunks: 24 });
+    expect(result.isError).not.toBe(true);
+    const [report] = JSON.parse(result.content.at(-1)!.text);
+    expect(report.levels).toEqual([{ timeLocal: "2026-01-15T00:00", level: 65 }]);
+    expect(report).not.toHaveProperty("intervals");
+  });
+
+  it("aggregates HRV history per month with nights and lastNightAvg extremes", async () => {
+    garmin = mockGarmin(() =>
+      Response.json({
+        hrvSummaries: [
+          { calendarDate: "2026-01-10", lastNightAvg: 50, weeklyAvg: 52 },
+          { calendarDate: "2026-01-20", lastNightAvg: 60, weeklyAvg: 54 },
+        ],
+      }),
+    );
+    const result = await callTool("garmin_get_hrv_history", { startDate: "2026-01-01", endDate: "2026-01-31", period: "month" });
+    expect(result.isError).not.toBe(true);
+    expect(JSON.parse(result.content.at(-1)!.text)).toEqual([
+      { month: "2026-01", nights: 2, lastNightAvg: 55, lastNightAvgMin: 50, lastNightAvgMax: 60, weeklyAvg: 53 },
+    ]);
+  });
+
   it("returns Garmin errors as tool errors", async () => {
     garmin = mockGarmin(() => new Response(null, { status: 404 }));
     const result = await callTool("garmin_get_activity", { activityId: 123 });
@@ -346,8 +488,8 @@ describe("activity files", () => {
   let garmin: ReturnType<typeof mockGarmin> | undefined;
   afterEach(() => garmin?.restore());
 
-  /** A small FIT activity: 600 one-second records at a fixed test location, one lap, one session. */
-  function fitActivity(): Uint8Array {
+  /** A small FIT activity: one-second records at a fixed test location, one lap, one session. */
+  function fitActivity(totalSeconds = 600): Uint8Array {
     const start = new Date("2026-11-01T08:00:00Z");
     const at = (seconds: number) => new Date(start.getTime() + seconds * 1000);
     const semicircles = (degrees: number) => Math.round(degrees * (2 ** 31 / 180));
@@ -356,7 +498,7 @@ describe("activity files", () => {
     // Generic so each message literal keeps its own fields; onMesg() is typed with the base Mesg.
     const write = <T extends object>(num: number, mesg: T) => encoder.onMesg(num, mesg);
     write(mesgNum.FILE_ID, { type: "activity", manufacturer: "development", product: 1, timeCreated: start });
-    for (let second = 0; second < 600; second++) {
+    for (let second = 0; second < totalSeconds; second++) {
       write(mesgNum.RECORD, {
         timestamp: at(second),
         heartRate: 140,
@@ -365,10 +507,10 @@ describe("activity files", () => {
         positionLong: semicircles(2.2945),
       });
     }
-    const totals = { startTime: start, totalElapsedTime: 600, totalTimerTime: 600, totalDistance: 1800 };
-    write(mesgNum.LAP, { timestamp: at(600), ...totals });
-    write(mesgNum.SESSION, { timestamp: at(600), sport: "running", avgHeartRate: 140, ...totals });
-    write(mesgNum.ACTIVITY, { timestamp: at(600), numSessions: 1, totalTimerTime: 600 });
+    const totals = { startTime: start, totalElapsedTime: totalSeconds, totalTimerTime: totalSeconds, totalDistance: totalSeconds * 3 };
+    write(mesgNum.LAP, { timestamp: at(totalSeconds), ...totals });
+    write(mesgNum.SESSION, { timestamp: at(totalSeconds), sport: "running", avgHeartRate: 140, ...totals });
+    write(mesgNum.ACTIVITY, { timestamp: at(totalSeconds), numSessions: 1, totalTimerTime: totalSeconds });
     return encoder.close();
   }
 
@@ -398,17 +540,46 @@ describe("activity files", () => {
 
   it("explains archives without FIT data", async () => {
     garmin = mockGarmin(() => new Response(zipSync({ "activity.gpx": new TextEncoder().encode("<gpx/>") })));
-    const result = await callTool("garmin_get_activity_fit", { activityId: 123 });
+    const result = await callTool("garmin_get_activity_fit", { activityId: 124 });
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toMatch(/no FIT data/);
   });
 
   it("omits GPS by default and returns a selected time window", async () => {
     garmin = mockGarmin(() => new Response(zipSync({ "test.fit": fitActivity() })));
-    const result = await callTool("garmin_get_activity_fit", { activityId: 123, includeRecords: true, startSeconds: 100, endSeconds: 110 });
+    const result = await callTool("garmin_get_activity_fit", { activityId: 125, includeRecords: true, startSeconds: 100, endSeconds: 110 });
     const decoded = JSON.parse(result.content.at(-1)!.text);
     expect(decoded.records.columns).not.toContain("lat");
     expect(decoded.sampling).toMatchObject({ windowRecords: 11, startSeconds: 100, endSeconds: 110 });
     expect(decoded.records.rows[0][0]).toBe(100);
+  });
+
+  it("returns the timeline when startSeconds/endSeconds are set without includeRecords", async () => {
+    garmin = mockGarmin(() => new Response(zipSync({ "window.fit": fitActivity() })));
+    const result = await callTool("garmin_get_activity_fit", { activityId: 128, startSeconds: 100, endSeconds: 110 });
+    const decoded = JSON.parse(result.content.at(-1)!.text);
+    expect(decoded.records.rows).toHaveLength(11);
+    expect(decoded.records.rows[0][0]).toBe(100);
+    expect(decoded.sampling).toMatchObject({ windowRecords: 11, startSeconds: 100, endSeconds: 110 });
+  });
+
+  it("caps recordBuckets at 40 and stays within MAX_RESULT_CHARS for maxRecords=500 on 1000 records", async () => {
+    garmin = mockGarmin(() => new Response(zipSync({ "long.fit": fitActivity(1000) })));
+    const result = await callTool("garmin_get_activity_fit", { activityId: 127, includeRecords: true, maxRecords: 500 });
+    expect(result.isError).not.toBe(true);
+    const body = result.content.at(-1)!.text;
+    expect(body.length).toBeLessThanOrEqual(MAX_RESULT_CHARS);
+    const decoded = JSON.parse(body);
+    expect(decoded.records.rows).toHaveLength(500);
+    expect(decoded.recordBuckets.length).toBeLessThanOrEqual(40);
+  });
+
+  it("reuses FIT_ARCHIVE_CACHE across window calls for the same activityId", async () => {
+    garmin = mockGarmin(() => new Response(zipSync({ "cached.fit": fitActivity() })));
+    const first = await callTool("garmin_get_activity_fit", { activityId: 126, startSeconds: 0, endSeconds: 10 });
+    const second = await callTool("garmin_get_activity_fit", { activityId: 126, startSeconds: 100, endSeconds: 110 });
+    expect(JSON.parse(first.content.at(-1)!.text).records.rows[0][0]).toBe(0);
+    expect(JSON.parse(second.content.at(-1)!.text).records.rows[0][0]).toBe(100);
+    expect(garmin.calls.filter((url) => url.pathname === "/download-service/files/activity/126")).toHaveLength(1);
   });
 });

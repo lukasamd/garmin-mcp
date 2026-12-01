@@ -8,7 +8,11 @@ import { addDays, daysBetween } from "../garmin/dates";
 type Row = Record<string, unknown>;
 
 export function coverageNote(rows: Row[], start: string, end: string): string {
-  const days = new Set(rows.map(row => row.calendarDate).filter((date): date is string => typeof date === "string" && date >= start && date <= end));
+  const days = new Set(
+    rows
+      .map((row) => row.calendarDate ?? row.date)
+      .filter((date): date is string => typeof date === "string" && date >= start && date <= end),
+  );
   return `Requested ${start} through ${end} (${daysBetween(start, end)} days); ${days.size} distinct dates were returned. Missing dates and fields are not zero; averages only include available measurements.`;
 }
 
@@ -78,13 +82,13 @@ export function summarizeSleep(night: Row): Row {
 /**
  * Average flat rows per week or month. Numeric fields become the mean over the
  * rows that have a value; timestamps and other fields are dropped. `countKey`
- * (default `days`) counts the rows, and each `extremes` field also gets its
- * `…Min` and `…Max`.
+ * (default `days`) counts the rows, each `extremes` field also gets its
+ * `…Min` and `…Max`, and each `totals` field also gets its `…Total`.
  */
 export function aggregate(
   rows: Row[],
   by: "day" | "week" | "month",
-  { countKey = "days", extremes = [] as string[] } = {},
+  { countKey = "days", extremes = [] as string[], totals = [] as readonly string[] } = {},
 ): Row[] {
   if (by === "day") return rows;
   const groups = new Map<string, Row[]>();
@@ -94,24 +98,30 @@ export function aggregate(
     const key = by === "month" ? date.slice(0, 7) : isoWeekStart(date);
     groups.set(key, [...(groups.get(key) ?? []), row]);
   }
-  return [...groups].map(([key, group]) => {
-    const averaged: Row = { [by === "month" ? "month" : "weekStarting"]: key, [countKey]: group.length };
-    const fields = new Set(group.flatMap((row) => Object.keys(row)));
-    const coverage: Record<string, number> = {};
-    for (const field of fields) {
-      const values = group.map((row) => row[field]).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-      // An average of epoch timestamps (bedtimes, wake times) means nothing.
-      if (values.length === 0 || values.some((value) => value >= 1e12)) continue;
-      averaged[field] = Math.round((values.reduce((sum, value) => sum + value, 0) / values.length) * 100) / 100;
-      if (values.length < group.length) coverage[field] = values.length;
-      if (extremes.includes(field)) {
-        averaged[`${field}Min`] = Math.min(...values);
-        averaged[`${field}Max`] = Math.max(...values);
+  return [...groups]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, group]) => {
+      const averaged: Row = { [by === "month" ? "month" : "weekStarting"]: key, [countKey]: group.length };
+      const fields = new Set(group.flatMap((row) => Object.keys(row)));
+      const coverage: Record<string, number> = {};
+      for (const field of fields) {
+        const values = group.map((row) => row[field]).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+        // An average of epoch timestamps (bedtimes, wake times) means nothing.
+        if (values.length === 0 || values.some((value) => value >= 1e12)) continue;
+        const sum = values.reduce((s, v) => s + v, 0);
+        averaged[field] = Math.round((sum / values.length) * 100) / 100;
+        if (values.length < group.length) coverage[field] = values.length;
+        if (extremes.includes(field)) {
+          averaged[`${field}Min`] = Math.min(...values);
+          averaged[`${field}Max`] = Math.max(...values);
+        }
+        if (totals.includes(field)) {
+          averaged[`${field}Total`] = Math.round(sum * 100) / 100;
+        }
       }
-    }
-    if (Object.keys(coverage).length) averaged.samplesPerField = coverage;
-    return averaged;
-  });
+      if (Object.keys(coverage).length) averaged.samplesPerField = coverage;
+      return averaged;
+    });
 }
 
 function isoWeekStart(date: string): string {
@@ -128,12 +138,12 @@ export type TotalsPeriod = "week" | "month" | "total";
  */
 export function sportOf(typeKey: string): string {
   const key = typeKey.replace(/_v\d+$/, "");
-  if (/running$/.test(key)) return "running";
-  if (/(cycling|biking|_ride|^ride)/.test(key)) return "cycling";
+  if (/(?:^|_)run(?:ning)?$/.test(key)) return "running";
+  if (/(cycling|biking|_bike|^e_bike|_ride|^ride|cyclocross)/.test(key)) return "cycling";
   if (/swimming$/.test(key)) return "swimming";
   if (/walking$/.test(key)) return "walking";
   if (/hiking$/.test(key)) return "hiking";
-  if (/skiing$/.test(key) && key !== "skiing") return key.includes("cross_country") ? "cross_country_skiing" : "skiing";
+  if (key.includes("skiing") && key !== "skiing") return key.includes("cross_country") || key.includes("skate_skiing") ? "cross_country_skiing" : "skiing";
   return key;
 }
 

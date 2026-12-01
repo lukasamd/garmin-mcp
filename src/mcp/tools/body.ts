@@ -63,7 +63,7 @@ export function registerBodyTools({ server, garmin, today }: ToolContext) {
         return jsonResult(
           inKilograms(await garmin.getJson(`/weight-service/weight/range/${range.start}/${range.end}`, { includeAll })),
         );
-      }),
+      }, "garmin_get_weight"),
   );
 
   server.registerTool(
@@ -93,7 +93,7 @@ export function registerBodyTools({ server, garmin, today }: ToolContext) {
           .map(({ weightDelta: _, ...row }) => row)
           .sort((a, b) => String(a.calendarDate).localeCompare(String(b.calendarDate)));
         return jsonResult(aggregate(oldestFirst, period, { countKey: "weighIns", extremes: ["weight"] }), { note });
-      }),
+      }, "garmin_get_weigh_ins"),
   );
 
   server.registerTool(
@@ -112,7 +112,7 @@ export function registerBodyTools({ server, garmin, today }: ToolContext) {
         return jsonResult(
           inKilograms(await garmin.getJson(`/goal-service/goal/user/effective/weightgoal/${range.start}/${range.end}`)),
         );
-      }),
+      }, "garmin_get_weight_goals"),
   );
 
   server.registerTool(
@@ -131,8 +131,9 @@ export function registerBodyTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get fitness age", ...READ_ONLY },
     },
     ({ date = today, fullHistoryScan }) =>
-      safely(async () =>
-        jsonResult(await garmin.getJson(`/fitnessage-service/fitnessage/v2/${date}`, { fullHistoryScan })),
+      safely(
+        async () => jsonResult(await garmin.getJson(`/fitnessage-service/fitnessage/v2/${date}`, { fullHistoryScan })),
+        "garmin_get_fitness_age",
       ),
   );
 
@@ -151,8 +152,9 @@ export function registerBodyTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get heart rate zones", ...READ_ONLY },
     },
     ({ generateDefaults }) =>
-      safely(async () =>
-        jsonResult(await garmin.getJson("/biometric-service/heartRateZones/v2", { generateDefaults })),
+      safely(
+        async () => jsonResult(await garmin.getJson("/biometric-service/heartRateZones/v2", { generateDefaults })),
+        "garmin_get_heart_rate_zones",
       ),
   );
 }

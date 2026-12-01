@@ -20,7 +20,10 @@ export function registerProfileTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get nutrition log", ...READ_ONLY },
     },
     ({ date = today, ...query }) =>
-      safely(async () => jsonResult(await garmin.getJson(`/nutrition-service/food/logs/${date}`, query))),
+      safely(
+        async () => jsonResult(await garmin.getJson(`/nutrition-service/food/logs/${date}`, query)),
+        "garmin_get_nutrition",
+      ),
   );
 
   server.registerTool(
@@ -33,8 +36,9 @@ export function registerProfileTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get menstrual cycle summary", ...READ_ONLY },
     },
     ({ date = today }) =>
-      safely(async () =>
-        jsonResult(await garmin.getJson(`/periodichealth-service/menstrualcycle/summary/${date}`)),
+      safely(
+        async () => jsonResult(await garmin.getJson(`/periodichealth-service/menstrualcycle/summary/${date}`)),
+        "garmin_get_menstrual_cycle",
       ),
   );
 
@@ -53,15 +57,17 @@ export function registerProfileTools({ server, garmin, today }: ToolContext) {
       annotations: { title: "Get menstrual cycle day", ...READ_ONLY },
     },
     ({ date = today, includeAnalysis, reducedResponse, includeBabyMovement }) =>
-      safely(async () =>
-        jsonResult(
-          await garmin.getJson(`/periodichealth-service/menstrualcycle/dayview/${date}`, {
-            todayDate: today,
-            includeAnalysis,
-            reducedResponse,
-            skipbm: !includeBabyMovement,
-          }),
-        ),
+      safely(
+        async () =>
+          jsonResult(
+            await garmin.getJson(`/periodichealth-service/menstrualcycle/dayview/${date}`, {
+              todayDate: today,
+              includeAnalysis,
+              reducedResponse,
+              skipbm: !includeBabyMovement,
+            }),
+          ),
+        "garmin_get_menstrual_cycle_day",
       ),
   );
 
@@ -74,6 +80,10 @@ export function registerProfileTools({ server, garmin, today }: ToolContext) {
       inputSchema: z.object({}),
       annotations: { title: "Get profile settings", ...READ_ONLY },
     },
-    () => safely(async () => jsonResult(await garmin.getJson("/userprofile-service/userprofile/settings"))),
+    () =>
+      safely(
+        async () => jsonResult(await garmin.getJson("/userprofile-service/userprofile/settings")),
+        "garmin_get_profile_settings",
+      ),
   );
 }

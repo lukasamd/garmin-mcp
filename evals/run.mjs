@@ -32,10 +32,8 @@ const prompts = JSON.parse(readFileSync(join(root, "evals/prompts.json"), "utf8"
 const outDir = join(root, "evals/results", new Date().toISOString().replace(/[:.]/g, "-"));
 mkdirSync(outDir, { recursive: true });
 
-/** OAuth as a regular client would: dynamic registration, consent with the owner password, PKCE. */
+/** OAuth as a regular client would: dynamic registration, consent via simulated Cloudflare Access, PKCE. */
 async function accessToken() {
-  const password = readFileSync(join(root, ".env"), "utf8").match(/^OWNER_PASSWORD=(.*)$/m)?.[1];
-  if (!password) throw new Error("OWNER_PASSWORD is missing from .env");
   const redirect = "http://localhost:9999/callback";
   const b64 = (buffer) => buffer.toString("base64url");
   const post = (path, body, headers = {}) => fetch(`${base}${path}`, { method: "POST", redirect: "manual", headers, body });
@@ -57,13 +55,32 @@ async function accessToken() {
     resource: `${base}/mcp`,
   });
   const consent = await fetch(`${base}/authorize?${query}`);
+  if (consent.status !== 200) {
+    throw new Error(
+      `Authorization consent page returned HTTP ${consent.status}. Run the server with wrangler dev and ACCESS_AUD=local-dev in .env so simulated Access (access.dev) authenticates /authorize.`,
+    );
+  }
   const handle = (await consent.text()).match(/name="handle" value="([^"]+)"/)?.[1];
+  if (!handle) {
+    throw new Error(
+      "Could not find consent handle on /authorize response. Ensure the server is running via wrangler dev with ACCESS_AUD=local-dev.",
+    );
+  }
   const cookie = consent.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
-  const approval = await post(`/authorize?${query}`, new URLSearchParams({ handle, decision: "approve", password }), {
+  const approval = await post(`/authorize?${query}`, new URLSearchParams({ handle, decision: "approve" }), {
     cookie,
     "content-type": "application/x-www-form-urlencoded",
   });
-  const code = new URL(approval.headers.get("location")).searchParams.get("code");
+  if (approval.status !== 302) {
+    throw new Error(
+      `Authorization approval returned HTTP ${approval.status} instead of 302. Ensure the server is running via wrangler dev with ACCESS_AUD=local-dev.`,
+    );
+  }
+  const location = approval.headers.get("location");
+  if (!location) {
+    throw new Error("Authorization approval did not return a Location redirect header.");
+  }
+  const code = new URL(location).searchParams.get("code");
   const token = await (
     await post(
       "/token",

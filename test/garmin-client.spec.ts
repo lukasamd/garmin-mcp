@@ -110,4 +110,121 @@ describe("GarminClient", () => {
     const client = new GarminClient({ apiKey: "k", region: "cn", kv: env.OAUTH_KV });
     expect(client.baseUrl).toBe("https://personal.connectapi.garmin.cn");
   });
+
+  it("retries once on 429 or 503 when Retry-After is 0, and does not retry when Retry-After is 5", async () => {
+    for (const status of [429, 503] as const) {
+      let dataCalls = 0;
+      const { client } = clientWith((url) => {
+        if (isTokenRequest(url)) return new Response(fakeJwt());
+        dataCalls += 1;
+        return dataCalls === 1
+          ? new Response("busy", { status, headers: { "retry-after": "0" } })
+          : Response.json({ ok: true });
+      });
+      expect(await client.getJson("/a")).toEqual({ ok: true });
+      expect(dataCalls).toBe(2);
+
+      let longRetryDataCalls = 0;
+      const longRetry = clientWith((url) => {
+        if (isTokenRequest(url)) return new Response(fakeJwt());
+        longRetryDataCalls += 1;
+        return new Response("busy", { status, headers: { "retry-after": "5" } });
+      });
+      await expect(longRetry.client.getJson("/a")).rejects.toMatchObject({ name: "GarminApiError", status });
+      expect(longRetryDataCalls).toBe(1);
+    }
+  });
+
+  it("retries transient 503 on token exchange when Retry-After is 0", async () => {
+    let tokenCalls = 0;
+    const { client, calls } = clientWith((url) => {
+      if (isTokenRequest(url)) {
+        tokenCalls += 1;
+        return tokenCalls === 1
+          ? new Response("unavailable", { status: 503, headers: { "retry-after": "0" } })
+          : new Response(fakeJwt());
+      }
+      return Response.json({ ok: true });
+    });
+    expect(await client.getJson("/a")).toEqual({ ok: true });
+    expect(calls.filter(({ url }) => isTokenRequest(url))).toHaveLength(2);
+  });
+
+  it("throws GarminApiError 502 on non-JSON 200 body and malformed token JSON", async () => {
+    const htmlClient = clientWith((url) =>
+      isTokenRequest(url) ? new Response(fakeJwt()) : new Response("<html>maintenance</html>", { status: 200 }),
+    );
+    await expect(htmlClient.client.getJson("/a")).rejects.toMatchObject({ name: "GarminApiError", status: 502 });
+
+    const badTokenClient = clientWith(() => new Response("{bad", { status: 200 }));
+    await expect(badTokenClient.client.getJson("/a")).rejects.toMatchObject({ name: "GarminApiError", status: 502 });
+  });
+
+  it("rejects getBytes responses exceeding 12 MiB by Content-Length or streamed size", async () => {
+    const limit = 12 * 1024 * 1024;
+    const declared = clientWith((url) => {
+      if (isTokenRequest(url)) return new Response(fakeJwt());
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(1));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-length": String(limit + 1) } });
+    });
+    await expect(declared.client.getBytes("/download-service/files/activity/1")).rejects.toMatchObject({
+      name: "GarminApiError",
+      status: 413,
+    });
+
+    const streamed = clientWith((url) => {
+      if (isTokenRequest(url)) return new Response(fakeJwt());
+      const chunk = new Uint8Array(1024 * 1024);
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent < 12) {
+            sent += 1;
+            controller.enqueue(chunk);
+          } else if (sent === 12) {
+            sent += 1;
+            controller.enqueue(new Uint8Array([1]));
+          } else {
+            controller.close();
+          }
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    await expect(streamed.client.getBytes("/download-service/files/activity/2")).rejects.toMatchObject({
+      name: "GarminApiError",
+      status: 413,
+    });
+  });
+
+  it("evicts the stale in-memory token on 401 even if renewal fails transiently", async () => {
+    // Expiry 630s sits inside the 600s freshness margin (<60s KV TTL), so only memoryTokens caches it.
+    const revoked = fakeJwt(630);
+    const fresh = fakeJwt();
+    let tokenCalls = 0;
+    let dataCalls = 0;
+    const authHeaders: Array<string | null> = [];
+
+    const { client } = clientWith((url, init) => {
+      if (isTokenRequest(url)) {
+        tokenCalls += 1;
+        if (tokenCalls === 1) return new Response(revoked);
+        if (tokenCalls === 2) return new Response(null, { status: 500 });
+        return new Response(fresh);
+      }
+      dataCalls += 1;
+      authHeaders.push(new Headers(init?.headers).get("Authorization"));
+      return dataCalls === 1 ? new Response(null, { status: 401 }) : Response.json({ ok: true });
+    });
+
+    await expect(client.getJson("/a")).rejects.toMatchObject({ name: "GarminApiError", status: 500 });
+    expect(await client.getJson("/a")).toEqual({ ok: true });
+    expect(tokenCalls).toBe(3);
+    expect(authHeaders).toEqual([`Bearer ${revoked}`, `Bearer ${fresh}`]);
+  });
 });

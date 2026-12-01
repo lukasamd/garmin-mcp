@@ -52,14 +52,35 @@ export function error(message: string): CallToolResult {
 }
 
 /** Run a tool body, turning failures into actionable tool errors. */
-export async function safely(run: () => Promise<CallToolResult>): Promise<CallToolResult> {
+export async function safely(run: () => Promise<CallToolResult>, tool?: string): Promise<CallToolResult> {
   try {
     return await run();
   } catch (cause) {
     if (cause instanceof GarminApiError) return error(cause.message);
-    console.error(JSON.stringify({ message: "tool failed", category: "unexpected" }));
+    console.error(
+      JSON.stringify({
+        message: "tool failed",
+        category: "unexpected",
+        ...(tool ? { tool } : undefined),
+        errorName: cause instanceof Error ? cause.name : typeof cause,
+      }),
+    );
     return error("Unexpected error while talking to Garmin. Retry; if it keeps failing, check the Worker logs.");
   }
+}
+
+const LOCATION_FIELD_RE = /^(lat|lon|latitude|longitude)$|(?:Lat|Long|Latitude|Longitude)$/i;
+
+/** Recursively remove GPS coordinate fields from objects while preserving arrays, primitives, and Dates. */
+export function stripLocationFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripLocationFields);
+  if (value === null || typeof value !== "object" || value instanceof Date) return value;
+  const result: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (LOCATION_FIELD_RE.test(key)) continue;
+    result[key] = stripLocationFields(item);
+  }
+  return result;
 }
 
 function clean(value: unknown, omit: Set<string>, depth: number): unknown {

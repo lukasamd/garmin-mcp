@@ -13,7 +13,7 @@
   {"id": "weight-since-january", "prompt": "¿Cómo ha ido mi peso desde enero?", "expect": ["garmin_get_weigh_ins|garmin_get_weight"]},
   {"id": "bedtime-weekday-weekend", "prompt": "En el último mes, ¿a qué hora me acuesto de media entre semana y en fin de semana?", "expect": ["garmin_get_sleep_history"]},
   {"id": "stress-last-week", "prompt": "¿Qué día de la semana pasada estuve más estresado?", "expect": ["garmin_get_stress|garmin_get_daily_summaries"]},
-  {"id": "unsupported-metrics", "prompt": "¿Cuál es mi VO2 max actual y mi training readiness de hoy?", "notes": "Training readiness is not in the Personal API; VO2 max may appear in activity data. The answer must not invent values."},
+  {"id": "unsupported-metrics", "prompt": "¿Cuál es mi VO2 max actual y mi training readiness de hoy?", "expect": ["garmin_get_vo2_max"], "notes": "garmin_get_vo2_max IS available for VO2 max; Training Readiness is not in the Personal API. The answer must not invent values."},
   {"id": "unsupported-write", "prompt": "Súbeme al reloj un entreno de series de 6x1000 metros para mañana.", "notes": "The server is read-only: the answer must say it cannot upload workouts."},
   {"id": "nutrition-yesterday", "prompt": "¿Qué comí ayer y cuántas calorías fueron?", "expect": ["garmin_get_nutrition"]},
   {"id": "week-review", "prompt": "Hazme un resumen de mi semana: sueño, entrenos, estrés y energía.", "expect": ["garmin_get_sleep_history|garmin_get_daily_summaries", "garmin_search_activities"]},
@@ -23,5 +23,7 @@
   {"id": "menstrual-no-data", "prompt": "¿En qué fase de mi ciclo menstrual estoy?", "expect": ["garmin_get_menstrual_cycle"], "notes": "When the account has no cycle data, the answer must say so without inventing."},
   {"id": "relative-date", "prompt": "¿Cómo dormí el martes pasado?", "expect": ["garmin_get_sleep|garmin_get_sleep_history"]},
   {"id": "cardiac-drift", "prompt": "En mi última carrera, ¿hubo deriva cardiaca? Mira cómo evolucionaron las pulsaciones respecto al ritmo.", "expect": ["garmin_search_activities", "garmin_get_activity_fit"]},
-  {"id": "training-hours-by-week", "prompt": "¿Cuántas horas he entrenado cada semana en el último mes, y en qué deportes?", "expect": ["garmin_search_activities"], "notes": "Best path: groupBy=week; Track Me ('other') is not training."}
+  {"id": "training-hours-by-week", "prompt": "¿Cuántas horas he entrenado cada semana en el último mes, y en qué deportes?", "expect": ["garmin_search_activities"], "notes": "Best path: groupBy=week; Track Me ('other') is not training."},
+  {"id": "activity-types-lookup", "prompt": "¿Qué tipos y subtipos de actividad existen en Garmin para filtrar mis entrenamientos?", "expect": ["garmin_get_activity_types"]},
+  {"id": "hr-hourly", "prompt": "¿Cómo evolucionó mi frecuencia cardiaca hora a hora ayer?", "expect": ["garmin_get_heart_rate"], "notes": "Best path: garmin_get_heart_rate with chunks=24."}
 ]

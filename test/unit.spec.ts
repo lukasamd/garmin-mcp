@@ -1,6 +1,8 @@
+import { Encoder, Profile } from "@garmin/fitsdk";
+import { zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { addDays, dateWindows, daysBetween, isValidDate, today } from "../src/garmin/dates";
-import { distanceSplits, downsample, heartRateChanges, summarizeBuckets, targetHeartRate } from "../src/garmin/fit";
+import { MAX_RECORD_BUCKETS, decodeFit, distanceSplits, downsample, heartRateChanges, summarizeBuckets, targetHeartRate, unzipActivity } from "../src/garmin/fit";
 import { MAX_RESULT_CHARS, jsonResult } from "../src/mcp/result";
 import { activityTotals, aggregate, sportOf, summarizeSleep } from "../src/mcp/summaries";
 
@@ -88,6 +90,57 @@ describe("FIT accuracy", () => {
     expect(heartRateChanges(records, 0)).toHaveLength(2);
     expect(targetHeartRate(records, 0, 0, 180)).toMatchObject({ firstReachedSeconds: 10 });
   });
+
+  it("filters ±1 m altitude noise with hysteresis while counting real climbs", () => {
+    const withAlt = (alts: number[]) =>
+      alts.map((altitude, index) => ({ timestamp: at(index * 10), distance: index * 100, altitude }));
+
+    const noise = distanceSplits(withAlt([100, 101, 100, 101]), 1000);
+    expect(noise[0]!.ascentMeters).toBeUndefined();
+
+    // A 1 m dip stays inside the 2 m hysteresis band, so net ascent from 100 -> 108 is 8 m.
+    const smallDip = distanceSplits(withAlt([100, 105, 104, 108]), 1000);
+    expect(smallDip[0]!.ascentMeters).toBe(8);
+
+    // A 2 m dip reaches ASCENT_HYSTERESIS_METERS and resets the reference before the next climb (5 + 5 = 10 m).
+    const fullDip = distanceSplits(withAlt([100, 105, 103, 108]), 1000);
+    expect(fullDip[0]!.ascentMeters).toBe(10);
+  });
+
+  it("rejects archives with more than 10 FIT files or unpacked size over 32 MiB", () => {
+    const manyFiles = Object.fromEntries(
+      Array.from({ length: 11 }, (_, index) => [`part_${index}.fit`, new Uint8Array([1, 2, 3])]),
+    );
+    expect(() => unzipActivity(zipSync(manyFiles))).toThrow(/unpacked safety limit/);
+
+    const oversized = zipSync({ "huge.fit": new Uint8Array(32 * 1024 * 1024 + 1) }, { level: 1 });
+    expect(() => unzipActivity(oversized)).toThrow(/unpacked safety limit/);
+  });
+
+  it("omits recordBuckets when window fits maxRecords and caps recordBuckets at 40 when downsampled", () => {
+    const start = new Date("2026-11-01T08:00:00Z");
+    const mesgNum = Profile.MesgNum as Record<"FILE_ID" | "RECORD" | "LAP" | "SESSION" | "ACTIVITY", number>;
+    const encoder = new Encoder();
+    const write = <T extends object>(num: number, mesg: T) => encoder.onMesg(num, mesg);
+    write(mesgNum.FILE_ID, { type: "activity", manufacturer: "development", product: 1, timeCreated: start });
+    for (let second = 0; second < 1000; second++) {
+      write(mesgNum.RECORD, { timestamp: new Date(start.getTime() + second * 1000), heartRate: 140 + (second % 20), distance: second * 3 });
+    }
+    const totals = { startTime: start, totalElapsedTime: 1000, totalTimerTime: 1000, totalDistance: 3000 };
+    write(mesgNum.LAP, { timestamp: new Date(start.getTime() + 1000 * 1000), ...totals });
+    write(mesgNum.SESSION, { timestamp: new Date(start.getTime() + 1000 * 1000), sport: "running", avgHeartRate: 150, ...totals });
+    write(mesgNum.ACTIVITY, { timestamp: new Date(start.getTime() + 1000 * 1000), numSessions: 1, totalTimerTime: 1000 });
+    const fitBytes = encoder.close();
+
+    const full = decodeFit("run.fit", fitBytes, { includeRecords: true, maxRecords: 1000, splitDistance: 1000 });
+    expect(full.records?.rows).toHaveLength(1000);
+    expect(full.recordBuckets).toBeUndefined();
+
+    const sampled = decodeFit("run.fit", fitBytes, { includeRecords: true, maxRecords: 500, splitDistance: 1000 });
+    expect(sampled.records?.rows).toHaveLength(500);
+    expect(sampled.recordBuckets).toHaveLength(MAX_RECORD_BUCKETS);
+    expect(sampled.recordBuckets!.length).toBeLessThanOrEqual(40);
+  });
 });
 
 describe("summaries", () => {
@@ -113,6 +166,28 @@ describe("summaries", () => {
       { weekStarting: "2026-11-02", days: 3, restingHeartRate: 53, samplesPerField: { restingHeartRate: 2 } },
     ]);
     expect(aggregate(rows, "month")).toEqual([{ month: "2026-11", days: 4, restingHeartRate: 52, samplesPerField: { restingHeartRate: 3 } }]);
+  });
+
+  it("sorts out-of-order dates chronologically and emits totals only when requested", () => {
+    const unordered = [
+      { calendarDate: "2026-03-02", steps: 3000 },
+      { calendarDate: "2026-01-15", steps: 1000 },
+      { calendarDate: "2026-01-16", steps: 2000 },
+      { calendarDate: "2026-02-10", steps: 4000 },
+    ];
+    const withoutTotals = aggregate(unordered, "month");
+    expect(withoutTotals).toEqual([
+      { month: "2026-01", days: 2, steps: 1500 },
+      { month: "2026-02", days: 1, steps: 4000 },
+      { month: "2026-03", days: 1, steps: 3000 },
+    ]);
+    expect(withoutTotals.every((row) => !("stepsTotal" in row))).toBe(true);
+
+    expect(aggregate(unordered, "month", { totals: ["steps"] })).toEqual([
+      { month: "2026-01", days: 2, steps: 1500, stepsTotal: 3000 },
+      { month: "2026-02", days: 1, steps: 4000, stepsTotal: 4000 },
+      { month: "2026-03", days: 1, steps: 3000, stepsTotal: 3000 },
+    ]);
   });
 });
 
@@ -146,9 +221,29 @@ describe("activityTotals", () => {
   });
 
   it("maps activity types to sport families", () => {
-    expect(["treadmill_running", "road_biking", "lap_swimming", "kayaking_v2", "other"].map(sportOf)).toEqual([
+    expect(
+      [
+        "treadmill_running",
+        "virtual_run",
+        "ultra_run",
+        "road_biking",
+        "cyclocross",
+        "e_bike_mountain",
+        "cross_country_skiing_ws",
+        "resort_skiing_snowboarding",
+        "lap_swimming",
+        "kayaking_v2",
+        "other",
+      ].map(sportOf),
+    ).toEqual([
+      "running",
+      "running",
       "running",
       "cycling",
+      "cycling",
+      "cycling",
+      "cross_country_skiing",
+      "skiing",
       "swimming",
       "kayaking",
       "other",
